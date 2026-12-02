@@ -49,6 +49,10 @@
 #include <clang/Frontend/CompilerInstance.h>
 #include <clang/Frontend/FrontendDiagnostic.h>
 #include <clang/Frontend/FrontendPluginRegistry.h>
+#include <clang/Lex/MacroArgs.h>
+#include <clang/Lex/MacroInfo.h>
+#include <clang/Lex/PPCallbacks.h>
+#include <clang/Lex/Preprocessor.h>
 
 #include <llvm/Support/raw_ostream.h>
 
@@ -63,10 +67,93 @@
 
 namespace ASTLib {
 
+// libc++ checks comparator const-callability through its generic invoke trait.
+// During an incomplete key's definition that candidate search can invalidate a
+// later conversion function in Clang. Check the actual binary call instead,
+// retaining the diagnostic attribute and its severity.
+class LibcxxComparatorHandler : public clang::PPCallbacks {
+  clang::Preprocessor &PP;
+  clang::ASTContext &Context;
+
+  bool hasDirectCallTrait() const {
+    auto Namespaces = Context.getTranslationUnitDecl()->lookup(
+        clang::DeclarationName(PP.getIdentifierInfo("__infer_capture")));
+    for (auto *Decl : Namespaces) {
+      if (auto *Namespace = llvm::dyn_cast<clang::NamespaceDecl>(Decl)) {
+        auto Traits = Namespace->lookup(clang::DeclarationName(
+            PP.getIdentifierInfo("is_directly_invokable")));
+        for (auto *Trait : Traits) {
+          if (auto *Template = llvm::dyn_cast<clang::ClassTemplateDecl>(Trait)) {
+            if (Template->getTemplatedDecl()->getDefinition()) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+ public:
+  LibcxxComparatorHandler(clang::Preprocessor &PP, clang::ASTContext &Context)
+      : PP(PP), Context(Context) {}
+
+  void MacroExpands(const clang::Token &Name,
+                    const clang::MacroDefinition &Definition,
+                    clang::SourceRange,
+                    const clang::MacroArgs *Args) override {
+    if (Name.getIdentifierInfo()->getName() != "_LIBCPP_DIAGNOSE_WARNING" ||
+        !Args) {
+      return;
+    }
+    const auto *Info = Definition.getMacroInfo();
+    static const char *Body[] = {"__attribute__", "(", "(", "diagnose_if",
+                                 "(", "__VA_ARGS__", ",", "\"warning\"",
+                                 ")", ")", ")"};
+    if (!Info->isFunctionLike() || !Info->isC99Varargs() ||
+        Info->getNumParams() != 1 || Info->getNumTokens() != 11) {
+      return;
+    }
+    for (unsigned I = 0; I != 11; ++I) {
+      if (PP.getSpelling(Info->getReplacementToken(I)) != Body[I]) {
+        return;
+      }
+    }
+    const auto *Tokens = Args->getUnexpArgument(0);
+    static const char *Condition[] = {
+        "!", "std", "::", "__invokable", "<", "_Compare", "const", "&",
+        ",", "_Tp", "const", "&", ",", "_Tp", "const", "&", ">",
+        "::", "value", ",",
+        "\"the specified comparator type does not provide a const call operator\""};
+    if (clang::MacroArgs::getArgLength(Tokens) != 21) {
+      return;
+    }
+    for (unsigned I = 0; I != 21; ++I) {
+      if (PP.getSpelling(Tokens[I]) != Condition[I]) {
+        return;
+      }
+    }
+    if (!hasDirectCallTrait()) {
+      return;
+    }
+    // Macro arguments are owned mutable tokens; callbacks receive a const view.
+    // Change only the two identifiers, keeping arguments and source locations.
+    auto *Mutable = const_cast<clang::Token *>(Tokens);
+    Mutable[1].setIdentifierInfo(PP.getIdentifierInfo("__infer_capture"));
+    Mutable[3].setIdentifierInfo(PP.getIdentifierInfo("is_directly_invokable"));
+  }
+};
+
 struct ASTExporterOptions : ASTPluginLib::PluginASTOptionsBase {
   bool withPointers = true;
   bool dumpComments = false;
   bool useMacroExpansionLocation = true;
+  /* Do not export the body of a function defined in a file whose normalized path matches this
+   * regular expression. The declaration itself, and everything else about it, is still
+   * exported; only the body is left out. Reading a body the frontend will not translate costs
+   * most of the memory of a capture, and a header full of generated template definitions can
+   * be the bulk of a translation unit on its own. */
+  std::string skipBodiesPathRegex;
   ATDWriter::ATDWriterOptions atdWriterOptions = {
       .useYojson = false,
       .prettifyJson = true,
@@ -76,6 +163,7 @@ struct ASTExporterOptions : ASTPluginLib::PluginASTOptionsBase {
       const ASTPluginLib::PluginASTOptionsBase::argmap_t &map) {
     ASTPluginLib::PluginASTOptionsBase::loadValuesFromEnvAndMap(map);
     loadBool(map, "AST_WITH_POINTERS", withPointers);
+    loadString(map, "SKIP_BODIES_PATH_REGEX", skipBodiesPathRegex);
     loadBool(map, "USE_YOJSON", atdWriterOptions.useYojson);
     loadBool(map, "PRETTIFY_JSON", atdWriterOptions.prettifyJson);
   }
@@ -219,6 +307,10 @@ class ASTExporter : public ConstDeclVisitor<ASTExporter<ATDWriter>>,
   const Decl *const NullPtrDecl;
   const Comment *const NullPtrComment;
 
+  // Compiled form of Options.skipBodiesPathRegex, built on first use.
+  std::unique_ptr<llvm::Regex> SkipBodiesRegex;
+  bool SkipBodiesRegexReady = false;
+
   // Keep track of the last location we print out so that we can
   // print out deltas from then on out.
   const char *LastLocFilename;
@@ -287,6 +379,7 @@ class ASTExporter : public ConstDeclVisitor<ASTExporter<ATDWriter>>,
   void dumpQualType(const QualType &qt);
   void dumpTypeOld(const Type *T);
   void dumpDeclRef(const Decl &Node);
+  bool shouldSkipBodyOf(const FunctionDecl *D);
   bool hasNodes(const DeclContext *DC);
   void dumpLookups(const DeclContext &DC);
   void dumpSelector(const Selector sel);
@@ -1632,6 +1725,9 @@ void ASTExporter<ATDWriter>::VisitFunctionDecl(const FunctionDecl *D) {
     DeclWithBody = nullptr;
   }
   bool HasDeclarationBody = D->doesThisDeclarationHaveABody();
+  if (HasDeclarationBody && shouldSkipBodyOf(D)) {
+    HasDeclarationBody = false;
+  }
   FunctionTemplateDecl *TemplateDecl = D->getPrimaryTemplate();
   SourceLocation PointOfInstantiation = D->getPointOfInstantiation();
   bool IsValidPointOfInstantiation = PointOfInstantiation.isValid();
@@ -1724,6 +1820,38 @@ void ASTExporter<ATDWriter>::VisitFunctionDecl(const FunctionDecl *D) {
     OF.emitTag("point_of_instantiation");
     dumpSourceLocation(PointOfInstantiation);
   }
+}
+
+template <class ATDWriter>
+bool ASTExporter<ATDWriter>::shouldSkipBodyOf(const FunctionDecl *D) {
+  if (Options.skipBodiesPathRegex.empty()) {
+    return false;
+  }
+  if (!SkipBodiesRegexReady) {
+    SkipBodiesRegexReady = true;
+    auto Candidate = std::make_unique<llvm::Regex>(Options.skipBodiesPathRegex);
+    std::string Error;
+    if (Candidate->isValid(Error)) {
+      SkipBodiesRegex = std::move(Candidate);
+    }
+    // an unusable regular expression leaves every body exported, which is the safe direction
+  }
+  if (!SkipBodiesRegex) {
+    return false;
+  }
+  const SourceManager &SM = Context.getSourceManager();
+  const SourceLocation ExpansionLoc = SM.getExpansionLoc(D->getLocation());
+  // A #line directive can rename the presumed file without changing physical ownership.
+  if (ExpansionLoc.isInvalid() || SM.isWrittenInMainFile(ExpansionLoc)) {
+    return false;
+  }
+  // Header filtering still uses the normalized presumed path recorded in the AST.
+  PresumedLoc PLoc = SM.getPresumedLoc(ExpansionLoc);
+  if (PLoc.isInvalid()) {
+    return false;
+  }
+  const std::string &Path = Options.normalizeSourcePath(PLoc.getFilename());
+  return SkipBodiesRegex->match(Path);
 }
 
 template <class ATDWriter>
@@ -5565,6 +5693,11 @@ class ExporterASTConsumer : public ASTConsumer {
                       std::shared_ptr<PreprocessorHandlerData> sharedData,
                       std::unique_ptr<raw_ostream> &&OS)
       : options(options), OS(std::move(OS)) {
+    if (CI.getLangOpts().CPlusPlus) {
+      CI.getPreprocessor().addPPCallbacks(
+          std::make_unique<LibcxxComparatorHandler>(CI.getPreprocessor(),
+                                                   CI.getASTContext()));
+    }
     if (ForceYojson) {
       options->atdWriterOptions.useYojson = true;
     }

@@ -44,6 +44,7 @@ import java.net.SocketException;
 import java.net.StandardSocketOptions;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLClassLoader;
 import java.net.URLConnection;
 import java.nio.ByteBuffer;
 import java.nio.channels.AsynchronousFileChannel;
@@ -1004,6 +1005,52 @@ public class ResourceLeaks {
     return stream;
   }
 
+  // URLClassLoader tests
+
+  public void urlClassLoaderNotClosedBad(URL[] urls) {
+    URLClassLoader loader = new URLClassLoader(urls);
+  }
+
+  public void urlClassLoaderNewInstanceNotClosedBad(URL[] urls) {
+    URLClassLoader loader = URLClassLoader.newInstance(urls);
+    loader.getURLs();
+  }
+
+  public void urlClassLoaderNotClosedAfterFindResourceBad(URL[] urls) {
+    URLClassLoader loader = new URLClassLoader(urls);
+    loader.findResource("resource.txt");
+  }
+
+  public void urlClassLoaderNotClosedOnLoadClassExceptionBad(URL[] urls) {
+    try {
+      URLClassLoader loader = new URLClassLoader(urls);
+      loader.loadClass("com.example.Foo");
+      loader.close();
+    } catch (IOException | ClassNotFoundException e) {
+    }
+  }
+
+  public void urlClassLoaderNotClosedOnFindResourcesExceptionBad(URL[] urls) {
+    try {
+      URLClassLoader loader = new URLClassLoader(urls);
+      loader.findResources("resource.txt");
+      loader.close();
+    } catch (IOException e) {
+    }
+  }
+
+  public void urlClassLoaderTryWithResourcesOk(URL[] urls)
+      throws IOException, ClassNotFoundException {
+    try (URLClassLoader loader = new URLClassLoader(urls)) {
+      loader.findResource("resource.txt");
+      loader.loadClass("com.example.Foo");
+    }
+  }
+
+  public URLClassLoader urlClassLoaderReturnedOk(URL[] urls) {
+    return URLClassLoader.newInstance(urls);
+  }
+
   // Selector.open returns a fresh selector that owns a native poll handle until close().
   // Left unknown, Pulse never allocates it, and select/keys/wakeup drop it, so not closing the
   // selector is missed.
@@ -1819,6 +1866,31 @@ public class ResourceLeaks {
   void scannerClosedOk() throws IOException {
     Scanner scanner = new Scanner(new FileInputStream("file.txt"));
     scanner.close();
+  }
+
+  void scannerNotClosedAfterNextLineBad() throws IOException {
+    Scanner scanner = new Scanner(new FileInputStream("file.txt"));
+    if (scanner.hasNextLine()) {
+      scanner.nextLine();
+    }
+  }
+
+  void scannerNotClosedAfterNextIntBad() throws IOException {
+    Scanner scanner = new Scanner(new FileInputStream("file.txt"));
+    scanner.nextInt();
+  }
+
+  void scannerNotClosedAfterUseDelimiterBad() throws IOException {
+    Scanner scanner = new Scanner(new FileInputStream("file.txt")).useDelimiter(",");
+    scanner.next();
+  }
+
+  void scannerClosedAfterUseDelimiterAndNextLineOk() throws IOException {
+    try (Scanner scanner = new Scanner(new FileInputStream("file.txt")).useDelimiter(",")) {
+      if (scanner.hasNextLine()) {
+        scanner.nextLine();
+      }
+    }
   }
 
   void processDestroyedOk() {

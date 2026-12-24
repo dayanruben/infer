@@ -184,20 +184,22 @@ module Resource = struct
     allocate_aux ~exn_class_name this_arg (Some delegation)
 
 
+  (* Like [allocate_returned] below, for static factories such as [URLClassLoader.newInstance] that
+     do not declare a checked exception. *)
+  let allocate_returned_no_exception class_name : model_no_non_disj =
+   fun ({callee_procname} as model_data) astate ->
+    let allocator = Attribute.JavaResource (JavaClassName.from_string class_name) in
+    let desc = Procname.to_simplified_string ~withclass:true callee_procname in
+    let<++> astate = Basic.alloc_not_null ~desc allocator None ~initialize:true model_data astate in
+    astate
+
+
   (* Static factories such as [java.nio.file.Files.newInputStream] return a fresh resource
      without going through a modeled constructor, so the returned object was never tracked
      (#2110). Allocate the return value as a resource of type [class_name] directly. *)
   let allocate_returned ~exn_class_name class_name : model_no_non_disj =
-   fun ({callee_procname} as model_data) astate ->
-    let allocator = Attribute.JavaResource (JavaClassName.from_string class_name) in
-    let desc = Procname.to_simplified_string ~withclass:true callee_procname in
-    let alloc_state =
-      let<++> astate =
-        Basic.alloc_not_null ~desc allocator None ~initialize:true model_data astate
-      in
-      astate
-    in
-    alloc_state
+   fun model_data astate ->
+    allocate_returned_no_exception class_name model_data astate
     @ call_may_throw_exception (JavaClassName.from_string exn_class_name) model_data astate
 
 
@@ -437,6 +439,50 @@ module Resource = struct
 
 
   let printstream_returns_receiver = StringSet.of_list ["append"; "format"; "printf"]
+
+  (* [java.util.Scanner] read/query methods do not close the scanner and do not throw checked
+     exceptions (any [IOException] from the underlying source is swallowed and exposed via
+     [ioException]). Left unknown, any of them makes Pulse drop a scanner that wraps a resource
+     such as [FileInputStream], so forgetting [close] is missed. [reset], [skip], [useDelimiter],
+     [useLocale] and [useRadix] return the same scanner. *)
+  let scanner_usage_modeled =
+    StringSet.of_list
+      [ "delimiter"
+      ; "findAll"
+      ; "findInLine"
+      ; "findWithinHorizon"
+      ; "hasNext"
+      ; "hasNextBigDecimal"
+      ; "hasNextBigInteger"
+      ; "hasNextBoolean"
+      ; "hasNextByte"
+      ; "hasNextDouble"
+      ; "hasNextFloat"
+      ; "hasNextInt"
+      ; "hasNextLine"
+      ; "hasNextLong"
+      ; "hasNextShort"
+      ; "ioException"
+      ; "locale"
+      ; "match"
+      ; "next"
+      ; "nextBigDecimal"
+      ; "nextBigInteger"
+      ; "nextBoolean"
+      ; "nextByte"
+      ; "nextDouble"
+      ; "nextFloat"
+      ; "nextInt"
+      ; "nextLine"
+      ; "nextLong"
+      ; "nextShort"
+      ; "radix"
+      ; "tokens" ]
+
+
+  let scanner_returns_receiver =
+    StringSet.of_list ["reset"; "skip"; "useDelimiter"; "useLocale"; "useRadix"]
+
 
   (* Read-only ZipFile/JarFile accessors. They do not close the archive, and leaving them unknown
      makes Pulse drop the resource as soon as one of them is called (#2106). *)
@@ -691,6 +737,23 @@ module Resource = struct
       ; "isReadOnly"
       ; "provider"
       ; "supportedFileAttributeViews" ]
+
+
+  (* [java.net.URLClassLoader] holds open JAR/file handles until [close]. The calls below do not
+     close the class loader. [loadClass], [getResource] and [getResources] are declared on
+     [ClassLoader], so the usage sets are matched on [ClassLoader]. [findClass] and [loadClass]
+     may throw [ClassNotFoundException], and [findResources] and [getResources] may throw
+     [IOException]. Left unknown, any of them makes Pulse drop the class loader. *)
+  let class_loader_usage_modeled_throws_IOException =
+    StringSet.of_list ["findResources"; "getResources"]
+
+
+  let class_loader_usage_modeled_throws_ClassNotFoundException =
+    StringSet.of_list ["findClass"; "loadClass"]
+
+
+  let class_loader_usage_modeled =
+    StringSet.of_list ["findResource"; "getResource"; "getResourceAsStream"; "getURLs"]
 
 
   (* [java.nio.channels.Pipe.open] returns a pipe whose source and sink channels each own a native
@@ -1284,6 +1347,29 @@ let matchers : matcher list =
   ; +map_context_tenv (PatternMatch.Java.implements "java.net.DatagramSocket")
     &::+ (fun _ proc_name_str -> StringSet.mem proc_name_str Resource.datagram_socket_usage_modeled)
     <>$ any_arg $+...$--> Basic.skip |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.net.URLClassLoader")
+    &:: "<init>" <>$ capt_arg_payload
+    $+...$--> (fun this -> Resource.allocate this)
+    |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.net.URLClassLoader")
+    &:: "newInstance"
+    <>--> Resource.allocate_returned_no_exception "java.net.URLClassLoader"
+    |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.lang.ClassLoader")
+    &::+ (fun _ proc_name_str ->
+    StringSet.mem proc_name_str Resource.class_loader_usage_modeled_throws_IOException )
+    <>$ any_arg
+    $+...$--> Resource.use ~exn_class_name:"java.io.IOException"
+    |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.lang.ClassLoader")
+    &::+ (fun _ proc_name_str ->
+    StringSet.mem proc_name_str Resource.class_loader_usage_modeled_throws_ClassNotFoundException )
+    <>$ any_arg
+    $+...$--> Resource.use ~exn_class_name:"java.lang.ClassNotFoundException"
+    |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.lang.ClassLoader")
+    &::+ (fun _ proc_name_str -> StringSet.mem proc_name_str Resource.class_loader_usage_modeled)
+    <>$ any_arg $+...$--> Basic.skip |> with_non_disj
   ; +map_context_tenv
        (PatternMatch.Java.implements_one_of
           ["java.io.FileInputStream"; "java.io.FileOutputStream"; "java.io.RandomAccessFile"] )
@@ -1745,6 +1831,14 @@ let matchers : matcher list =
     &::+ (fun _ proc_name_str -> StringSet.mem proc_name_str Resource.printstream_returns_receiver)
     <>$ capt_arg_payload
     $+...$--> Basic.id_first_arg ~desc:"java.io.PrintStream"
+    |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.util.Scanner")
+    &::+ (fun _ proc_name_str -> StringSet.mem proc_name_str Resource.scanner_usage_modeled)
+    <>$ any_arg $+...$--> Basic.skip |> with_non_disj
+  ; +map_context_tenv (PatternMatch.Java.implements "java.util.Scanner")
+    &::+ (fun _ proc_name_str -> StringSet.mem proc_name_str Resource.scanner_returns_receiver)
+    <>$ capt_arg_payload
+    $+...$--> Basic.id_first_arg ~desc:"java.util.Scanner"
     |> with_non_disj
   ; +map_context_tenv (PatternMatch.Java.implements "java.io.Closeable")
     &:: "close" <>$ capt_arg_payload $--> Resource.release |> with_non_disj
